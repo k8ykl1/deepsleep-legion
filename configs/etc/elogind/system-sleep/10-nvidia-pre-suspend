@@ -1,0 +1,14 @@
+#!/bin/sh
+# Artix/elogind lacks systemd's nvidia-suspend/nvidia-hibernate services.
+# Save NVIDIA VRAM state before suspend, hibernate, and initial suspend-then-hibernate.
+case "$1:$2:${SYSTEMD_SLEEP_ACTION:-}" in
+    pre:suspend:*|pre:hybrid-sleep:*)
+        /usr/bin/nvidia-sleep.sh "suspend"
+        ;;
+    pre:hibernate:*)
+        /usr/bin/nvidia-sleep.sh "hibernate"
+        ;;
+    pre:suspend-then-hibernate:suspend|pre:suspend-then-hibernate:)
+        /usr/bin/nvidia-sleep.sh "suspend"
+        ;;
+esac

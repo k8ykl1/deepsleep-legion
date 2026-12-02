@@ -1,0 +1,7 @@
+# Disable wakeup from internal ITE RGB/HID controllers (1-7 and 1-8)
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="048d", ATTR{idProduct}=="c993", ATTR{power/wakeup}="disabled"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="048d", ATTR{idProduct}=="c996", ATTR{power/wakeup}="disabled"
+
+# Disable wakeup from Realtek Ethernet root port RP07 (0000:00:1c.0) and NIC (r8169)
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:1c.0", ATTR{power/wakeup}="disabled"
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:07:00.0", ATTR{power/wakeup}="disabled"

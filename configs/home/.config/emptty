@@ -1,0 +1,40 @@
+#!/bin/sh
+# emptty user config: River is the single supported session.
+# GPU policy: iGPU by default for every GUI app; dGPU is opt-in via nvidia-run.
+# Exports here reach river itself, so riverctl-spawned apps inherit them too.
+# Exports in river/init only reach processes spawned by that config script.
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+export MESA_VK_DEVICE_SELECT=8086:a78b!
+# Pin wlroots/river to Intel iGPU so the compositor does not hold /dev/nvidia0 open.
+# WLR_DRM_DEVICES is colon-separated, so a by-path name (pci-0000:00:02.0-card)
+# breaks into three bad paths. Resolve the PCI slot to a colon-free /dev/dri/cardN
+# node instead; this stays correct even if card numbers swap after a reboot.
+_igpu_card=
+for _drm in /sys/class/drm/card[0-9]*; do
+    [ -e "$_drm/device" ] || continue
+    case "$(readlink -f "$_drm/device" 2>/dev/null)" in
+        */0000:00:02.0) _igpu_card="/dev/dri/${_drm##*/}"; break ;;
+    esac
+done
+if [ -n "$_igpu_card" ] && [ -c "$_igpu_card" ]; then
+    export WLR_DRM_DEVICES="$_igpu_card"
+else
+    printf 'emptty: could not resolve iGPU DRM card; letting wlroots auto-detect\n' >&2
+    unset WLR_DRM_DEVICES
+fi
+unset _drm _igpu_card
+Name=River
+# Omit Exec= so emptty executes this +x file as a session script (preserving exports and dbus-run-session).
+# Exec=/usr/bin/river
+Environment=wayland
+Selection=false
+DesktopNames=river
+
+# emptty's own DBUS_LAUNCH does not take effect for this wayland session, so
+# every child (compositor, PipeWire, portals) inherits the bus explicitly.
+if [ "$#" -gt 0 ]; then
+    exec dbus-run-session -- "$@"
+fi
+
+# Fallback when run by hand without a selected session.
+exec dbus-run-session -- /usr/bin/river

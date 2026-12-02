@@ -1,0 +1,11 @@
+#!/bin/sh
+# /usr/lib/elogind/system-sleep/nvidia omits RestoreVT on post:suspend-then-hibernate.
+# Restore the original VT if nvidia-sleep.sh switched away from it.
+XORG_VT_FILE="/var/run/nvidia-sleep/Xorg.vt_number"
+if [ "$1" = "post" ] && [ "$2" = "suspend-then-hibernate" ] && [ -f "$XORG_VT_FILE" ]; then
+    VT=$(cat "$XORG_VT_FILE" 2>/dev/null || true)
+    rm -f "$XORG_VT_FILE"
+    if [ -n "$VT" ]; then
+        chvt "$VT" 2>/dev/null || true
+    fi
+fi
