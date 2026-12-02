@@ -1,0 +1,1 @@
+ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_NAME}=="ACAD", RUN+="/usr/local/bin/refresh-rate-udev"

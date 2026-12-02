@@ -1,0 +1,7 @@
+# /etc/rc.local -- rc.local for Artix Linux
+#
+# Enter your custom commands here. It will be executed on stage 2
+# before running services.
+
+/usr/local/sbin/nvidia-rtd3-rebind
+/usr/local/sbin/loq-power-switch auto

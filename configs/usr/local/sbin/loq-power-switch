@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOCK="/run/loq-power-switch.lock"
+exec 9>"$LOCK"
+flock -w 10 9 || exit 0
+
+MODE="${1:-auto}"
+if [ "$MODE" = "auto" ]; then
+  if [ "$(cat /sys/class/power_supply/ACAD/online 2>/dev/null || echo 1)" = "0" ]; then
+    MODE="power-saver"
+  else
+    MODE="balanced"
+  fi
+fi
+
+case "$MODE" in
+  performance|prf|ac) MODE="performance" ;;
+  balanced|bal)       MODE="balanced" ;;
+  power-saver|sav|bat|low-power) MODE="power-saver" ;;
+  *)
+    echo "Usage: $0 {auto|performance|balanced|power-saver}" >&2
+    exit 1
+    ;;
+esac
+
+set_rapl() {
+  local pl1="$1" pl2="$2"
+  for d in /sys/class/powercap/intel-rapl:0 /sys/class/powercap/intel-rapl-mmio:0; do
+    [ -w "$d/constraint_0_power_limit_uw" ] && echo "$pl1" > "$d/constraint_0_power_limit_uw" || true
+    [ -w "$d/constraint_1_power_limit_uw" ] && echo "$pl2" > "$d/constraint_1_power_limit_uw" || true
+  done
+}
+
+set_usb_control() {
+  local target_vidpid="$1" ctrl="$2"
+  for d in /sys/bus/usb/devices/*; do
+    [ -f "$d/idVendor" ] || continue
+    if [ "$(cat "$d/idVendor"):$(cat "$d/idProduct")" = "$target_vidpid" ]; then
+      [ -w "$d/power/control" ] && echo "$ctrl" > "$d/power/control" || true
+    fi
+  done
+}
+
+set_pci_control() {
+  local ctrl="$1"
+  for p in 0000:00:01.0 0000:01:00.0 0000:01:00.1 0000:00:14.3 0000:06:00.0 0000:00:15.*; do
+    [ -w "/sys/bus/pci/devices/$p/power/control" ] && echo "$ctrl" > "/sys/bus/pci/devices/$p/power/control" || true
+  done
+}
+
+set_r8169() {
+  local action="$1"
+  if [ "$action" = "unbind" ] && [ -e /sys/bus/pci/drivers/r8169/0000:07:00.0 ]; then
+    echo 0000:07:00.0 > /sys/bus/pci/drivers/r8169/unbind || true
+  elif [ "$action" = "bind" ] && [ ! -e /sys/bus/pci/drivers/r8169/0000:07:00.0 ] && [ -e /sys/bus/pci/devices/0000:07:00.0 ]; then
+    echo 0000:07:00.0 > /sys/bus/pci/drivers/r8169/bind || true
+  fi
+}
+
+set_services() {
+  local verb="$1"
+  for s in ananicy-cpp ssh-reverse-tunnel; do
+    [ -d "/run/runit/service/$s" ] && sv "$verb" "/run/runit/service/$s" >/dev/null 2>&1 || true
+  done
+}
+
+BL="/sys/class/backlight/nvidia_wmi_ec_backlight/brightness"
+PREV_BL_FILE="/run/loq-prev-brightness"
+
+if [ "$MODE" = "power-saver" ]; then
+  tlp power-saver >/dev/null 2>&1 || true
+  echo low-power > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+  set_rapl 15000000 28000000
+
+  modprobe -r i2c_hid_acpi 2>/dev/null || true
+  if ! fuser /dev/dri/card0 /dev/nvidia* >/dev/null 2>&1; then
+    modprobe -r nvidia_drm nvidia_modeset 2>/dev/null || true
+  fi
+  set_r8169 unbind
+  set_pci_control auto
+  set_usb_control "0b0e:0300" auto
+  set_usb_control "048d:c993" auto
+  set_usb_control "048d:c996" auto
+  set_services down
+
+  if [ -w "$BL" ]; then
+    CUR=$(cat "$BL" 2>/dev/null || echo 180)
+    if [ "$CUR" -gt 200 ]; then
+      echo "$CUR" > "$PREV_BL_FILE"
+      echo 180 > "$BL"
+    fi
+  fi
+
+elif [ "$MODE" = "balanced" ]; then
+  tlp balanced >/dev/null 2>&1 || true
+  echo balanced > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+  set_rapl 45000000 90000000
+
+  modprobe i2c_hid_acpi 2>/dev/null || true
+  modprobe nvidia_drm modeset=1 2>/dev/null || true
+  set_r8169 bind
+  set_pci_control auto
+  set_usb_control "0b0e:0300" on
+  set_usb_control "048d:c993" auto
+  set_usb_control "048d:c996" auto
+  set_services up
+
+  if [ -w "$BL" ]; then
+    PREV=$(cat "$PREV_BL_FILE" 2>/dev/null || echo 320)
+    [ "$(cat "$BL" 2>/dev/null || echo 320)" -le 200 ] && echo "$PREV" > "$BL" || true
+  fi
+
+else
+  # performance
+  tlp performance >/dev/null 2>&1 || true
+  echo performance > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+  set_rapl 95000000 162000000
+
+  modprobe i2c_hid_acpi 2>/dev/null || true
+  modprobe nvidia_drm modeset=1 2>/dev/null || true
+  set_r8169 bind
+  for p in 0000:00:01.0 0000:01:00.0 0000:01:00.1; do
+    [ -w "/sys/bus/pci/devices/$p/power/control" ] && echo auto > "/sys/bus/pci/devices/$p/power/control" || true
+  done
+  set_usb_control "0b0e:0300" on
+  set_usb_control "048d:c993" on
+  set_usb_control "048d:c996" on
+  set_services up
+
+  if [ -w "$BL" ]; then
+    PREV=$(cat "$PREV_BL_FILE" 2>/dev/null || echo 320)
+    [ "$(cat "$BL" 2>/dev/null || echo 320)" -le 200 ] && echo "$PREV" > "$BL" || true
+  fi
+fi

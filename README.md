@@ -1,6 +1,6 @@
 # deepsleep-legion
 
-Sleep architecture analysis, configuration, and automation scripts for achieving low-drain sleep and zero-drain overnight standby on a **Lenovo LOQ 15IRX9 (`83DV`)** running **Artix Linux (`runit` + `elogind`)**.
+Sleep architecture, runtime power-mode management, configuration, and telemetry scripts for low-drain sleep, zero-drain overnight standby, and multi-mode battery tuning on a **Lenovo LOQ 15IRX9 (`83DV`)** running **Artix Linux (`runit` + `elogind`)**.
 
 ---
 
@@ -26,9 +26,9 @@ Sleep architecture analysis, configuration, and automation scripts for achieving
 Background silicon and firmware constraints (detailed in [deepsleepanalysis.md](deepsleepanalysis.md)) dictate the sleep strategy on this hardware:
 
 1. **ACPI S3 is exposed and supported**: `/sys/power/mem_sleep` reports `s2idle [deep]`, and `dmesg` logs `ACPI: PM: (supports S0 S3 S4 S5)`.
-2. **dGPU lacks ACPI D3cold (`_PR3`) and S0ix support**:
-   - Upstream PCIe root port `0000:00:01.0` (`PEG010`) exposes `power_resources_D0` and `power_resources_D3hot` (`LNXPOWER:00`), with no `power_resources_D3cold`.
-   - `/proc/driver/nvidia/gpus/*/power` reports `Runtime D3 status: Not supported` and `S0ix Power Management: Platform Support: Not Supported` (`Status: Disabled`).
+2. **dGPU S0ix unsupported and boot-time RTD3 regression**:
+   - Upstream PCIe root port `0000:00:01.0` (`PEG010`) exposes `power_resources_D0` and `power_resources_D3hot` (`LNXPOWER:00`), while `S0ix Power Management: Platform Support: Not Supported` (`Status: Disabled`).
+   - At boot, `/proc/driver/nvidia/gpus/*/power` reports `Runtime D3 status: Not supported` due to a Linux 7.3+ kernel-thread initialization regression (fixed at runtime via `nvidia-rtd3-rebind` below, which enables `D3cold`).
 3. **DDR5 / HX floor**: Slotted DDR5 self-refresh and Raptor Lake-HX + HM770 power rails impose a higher suspend-to-RAM floor than soldered-LPDDR5X ultrabooks.
 4. **Secure Boot is disabled (`lockdown: [none]`)**: Kernel lockdown does not block hibernation (`S4`).
 
@@ -71,6 +71,54 @@ Using **ACPI S3 (`deep`)** for short breaks (`2h`) followed by automatic transit
 
 ---
 
+## Runtime Power Modes & Battery Optimizations
+
+In addition to `S3`/`S4` sleep, runtime power management uses **TLP 1.10.2** (`PRF`/`BAL`/`SAV`) paired with [configs/usr/local/sbin/loq-power-switch](configs/usr/local/sbin/loq-power-switch) and [configs/usr/local/sbin/nvidia-rtd3-rebind](configs/usr/local/sbin/nvidia-rtd3-rebind) so non-TLP hardware settings mutate together across all three modes.
+
+### Runtime Issues Identified and Fixed
+
+#### 1. Linux 7.3+ NVIDIA RTD3 Regression (`0000:01:00.0` + `0000:00:01.0`)
+- **Symptom**: On `7.3.4-1-cachyos-gcc` + `nvidia-open 620.73.04`, boot-time module probe leaves `Runtime D3 status: Not supported` and locks `0000:01:00.0` in `D0` (`Video Memory: Active`). Testing `NVreg_DynamicPowerManagement=0x03` reported `Disabled by default`; `0x02` is required.
+- **Root cause**: Starting in Linux 7.3, `kthreadd` runs in an empty `nullfs` root, so driver probe in kernel-thread context cannot read `/sys/bus/pci/devices/0000:01:00.0/config`. Additionally, leaving `nvidia_drm` loaded allows Wayland/Chromium DRM probing of `/dev/dri/card0` to wake the dGPU back to `D0`.
+- **Fix** ([configs/usr/local/sbin/nvidia-rtd3-rebind](configs/usr/local/sbin/nvidia-rtd3-rebind), [configs/etc/rc.local](configs/etc/rc.local)):
+  - Unbinds and rebinds `0000:01:00.0` synchronously from userspace at boot, switching RTD3 to `Enabled (fine-grained)` and allowing both `0000:01:00.0` and `0000:00:01.0` to enter **`D3cold`** (`Video Memory: Off`).
+  - `loq-power-switch` unloads `nvidia_drm` + `nvidia_modeset` in `power-saver` mode (when unused) so `0000:01:00.0` stays in `D3cold`, and reloads `nvidia_drm` in `balanced` / `performance` modes.
+
+#### 2. PCIe ASPM L1.2 Substates and Idle `r8169`
+- **Symptom**: `PCIE_ASPM_ON_SAV="powersave"` left `L1SubCtl1` disabled (`PCI-PM_L1.2- ASPM_L1.2-`) on `01:00.0`, `06:00.0` (SK hynix BC901 NVMe), and `07:00.0` (`r8169`).
+- **Fix**: Enabled `powersupersave` in [configs/etc/tlp.d/99-custom.conf](configs/etc/tlp.d/99-custom.conf) (enables `PCI-PM_L1.2+` and `ASPM_L1.2+` on `06:00.0`) and unbound idle `0000:07:00.0` (`r8169`) in `power-saver`.
+
+#### 3. Touchpad I2C/DMA Interrupt Storm (`idma64.0` / `FTCS0038:00`)
+- **Symptom**: Even hands-off, `idma64.0, i2c_designware.0` (`IRQ 27`) + `FTCS0038:00` (`IRQ 150`, `intel-gpio 455`) fired **~924–2,973 IRQ/s**, keeping CPU `Busy%` elevated and `Pkg%pc2`/`Pkg%pc3` near `0%`. Reloading `i2c_hid_acpi` did not clear the storm.
+- **Measured impact of unloading `i2c_hid_acpi`**: `idma64.0` dropped to **0/s**, 5-second total interrupts fell **50,146 -> 9,210 (-82%)**, `Busy%` fell **10.25% -> 1.64%**, `Pkg%pc2` rose **0% -> 44.17%**, and `Pkg%pc3` rose **0% -> 16.70%**.
+- **Fix**: `loq-power-switch` unloads `i2c_hid_acpi` in `power-saver` (assuming external mouse / keyboard workflow) and reloads it in `balanced` / `performance`.
+
+#### 4. RAPL Caps, Backlight, USB PM, Services, and Refresh Rate
+- **RAPL tuning**: Uncapped `intel-rapl:0` (`95 W / 162 W`) allowed high spikes, while `PL1=6 W` throttled cores (`PKG_% ~97.7%`) to `400 MHz` because uncore/package overhead took ~5.5–8.4 W, making Electron apps (`helium`, `signal`) lag. `power-saver` sets `PL1=15 W / PL2=28 W` for smooth UI responsiveness.
+- **Backlight & `i915`**: Display backlight uses `nvidia_wmi_ec_backlight` (`max_brightness=800`; `intel_backlight` and eDP PSR are absent). `power-saver` saves brightness `> 200` to `/run/loq-prev-brightness` and dims to `180`; `balanced`/`performance` restore the saved value (default `320`).
+- **TLP + USB + Services + Refresh Rate**: `RUNTIME_PM_DRIVER_DENYLIST=""` and `USB_EXCLUDE_AUDIO=0` allow `nvidia`, `xhci_hcd`, and Jabra (`0b0e:0300`) runtime PM; `ananicy-cpp` and `ssh-reverse-tunnel` are stopped (`sv down`) in `power-saver`; [configs/etc/udev/rules.d/95-power-refresh-rate.rules](configs/etc/udev/rules.d/95-power-refresh-rate.rules) + [configs/home/.local/bin/refresh-rate](configs/home/.local/bin/refresh-rate) switch `eDP-1` between `60 Hz` (BAT) and `144 Hz` (AC).
+- **Remaining `PC6`/`PC8` blocker**: With USB audio (`0b0e:0300`) or a 2.4G dongle (`1ea7:0066`) active, `PMC0:XHCI` reports `State: On` with `LTR 153.6–317.4 us`, preventing `Pkg%pc6`/`Pkg%pc8` entry, and `linux-cachyos-gcc` (`1000 Hz`) generates ~`2,085/s` `LOC` timer interrupts under active Electron load.
+
+### Three-Mode Matrix (`loq-power-switch` + `tlp`)
+
+`ACAD` udev events ([configs/etc/udev/rules.d/99-loq-power-switch.rules](configs/etc/udev/rules.d/99-loq-power-switch.rules)) run `loq-power-switch auto`, mapping battery (`0`) to `power-saver` and AC (`1`) to `balanced`.
+
+| Subsystem | `power-saver` (`SAV`, BAT auto) | `balanced` (`BAL`, AC auto) | `performance` (`PRF`, manual) |
+| --- | --- | --- | --- |
+| TLP / ACPI `platform_profile` | `SAV` / `low-power` | `BAL` / `balanced` | `PRF` / `performance` |
+| CPU Governor / EPP | `powersave` / `power` | `powersave` / `balance_performance` | `performance` / `performance` |
+| `CPU_MAX_PERF` / Boost / HWP Dyn | `50%` / off / off | `100%` / on / on | `100%` / on / on |
+| RAPL `PL1` / `PL2` (`msr` + `mmio`) | `15 W` / `28 W` | `45 W` / `90 W` | `95 W` / `162 W` |
+| PCIe ASPM | `powersupersave` | `powersupersave` | `default` |
+| `nvidia_drm` + `01:00.0` PM | unloaded / `auto` (`D3cold`) | loaded / `auto` | loaded / `auto` |
+| Touchpad (`i2c_hid_acpi`) | unloaded | loaded | loaded |
+| Ethernet (`r8169` `07:00.0`) | unbound | bound | bound |
+| `ananicy-cpp` + `ssh-reverse-tunnel` | `sv down` | `sv up` | `sv up` |
+| USB PM (`0b0e:0300` / `048d:*`) | `auto` / `auto` | `on` / `auto` | `on` / `on` |
+| Backlight (`nvidia_wmi_ec_backlight`) | save & dim to `180` | restore (default `320`) | restore (default `320`) |
+
+---
+
 ## Repository Contents
 
 ```text
@@ -86,19 +134,33 @@ Using **ACPI S3 (`deep`)** for short breaks (`2h`) followed by automatic transit
 │   │   │       ├── 10-nvidia-pre-suspend
 │   │   │       └── 99-nvidia-vt-restore
 │   │   ├── modprobe.d/nvidia-pm.conf
-│   │   └── udev/rules.d/90-sleep-wakeups.rules
-│   └── home/
-│       └── .config/emptty
+│   │   ├── rc.local
+│   │   ├── tlp.d/99-custom.conf
+│   │   └── udev/rules.d/
+│   │       ├── 90-sleep-wakeups.rules
+│   │       ├── 95-power-refresh-rate.rules
+│   │       └── 99-loq-power-switch.rules
+│   ├── home/
+│   │   ├── .config/emptty
+│   │   └── .local/bin/refresh-rate
+│   └── usr/local/
+│       ├── bin/refresh-rate-udev
+│       └── sbin/
+│           ├── loq-power-switch
+│           └── nvidia-rtd3-rebind
 └── scripts/
     ├── apply_deepsleep.sh
-    └── measure_sleep_watts.sh
+    ├── measure_sleep_watts.sh
+    └── power-audit.sh
 ```
 
 ---
 
 ## Usage
 
-Apply the system-wide setup (requires root; targets Btrfs root with `systemd-boot` and `mkinitcpio`):
+### Sleep Setup
+
+Apply the sleep setup (requires root; targets Btrfs root with `systemd-boot` and `mkinitcpio`):
 
 ```sh
 sudo ./scripts/apply_deepsleep.sh
@@ -122,6 +184,34 @@ Measure average S3 battery draw over a 1-hour timed suspend (unplug AC power and
 sudo ./scripts/measure_sleep_watts.sh 3600
 ```
 
+### Runtime Power Mode Switching & Telemetry
+
+Install runtime power configs/scripts (if not already present on `/`):
+
+```sh
+sudo install -m 644 configs/etc/tlp.d/99-custom.conf /etc/tlp.d/99-custom.conf
+sudo install -m 644 configs/etc/udev/rules.d/99-loq-power-switch.rules /etc/udev/rules.d/99-loq-power-switch.rules
+sudo install -m 755 configs/usr/local/sbin/nvidia-rtd3-rebind /usr/local/sbin/nvidia-rtd3-rebind
+sudo install -m 755 configs/usr/local/sbin/loq-power-switch /usr/local/sbin/loq-power-switch
+sudo install -m 755 configs/etc/rc.local /etc/rc.local
+sudo udevadm control --reload-rules
+```
+
+Switch modes manually (or let `ACAD` udev auto-switch `power-saver` / `balanced`):
+
+```sh
+sudo loq-power-switch power-saver   # low-power mode
+sudo loq-power-switch balanced      # balanced mode
+sudo loq-power-switch performance   # max performance mode
+sudo loq-power-switch auto          # match current AC/BAT state
+```
+
+Capture a single-pass power/C-state/IRQ telemetry log on battery (`power-audit.sh` requires `turbostat` and `nvme-cli`; note `turbostat` on this CPU does not support `Pkg%pc10` and backlight is under `nvidia_wmi_ec_backlight`):
+
+```sh
+sudo ./scripts/power-audit.sh
+```
+
 ---
 
 ## Verification Status
@@ -134,8 +224,13 @@ sudo ./scripts/measure_sleep_watts.sh 3600
 - `/sys/power/mem_sleep` is `s2idle [deep]`.
 - `1-7`, `1-8`, and `0000:00:1c.0` report `power/wakeup` = `disabled`; `RP07` in `/proc/acpi/wakeup` is `*disabled`.
 - Timed 30-second S3 test (`rtcwake -m mem -s 30` on battery): entered `PM: suspend entry (deep)` -> `S3`, woke cleanly in `34s` (`suspend_success=1`), `BAT1/energy_now` moved from `37.84 Wh` to `37.82 Wh` (too short for steady-state wattage due to `0.01 Wh` resolution and suspend/wake overhead).
+- Runtime `nvidia-rtd3-rebind` (`0x02`) + unloading `nvidia_drm`: `Runtime D3 status: Enabled (fine-grained)`, both `0000:01:00.0` and `0000:00:01.0` enter `D3cold` (`Video Memory: Off`).
+- Runtime `powersupersave`: `0000:06:00.0` (`nvme0`) enabled `PCI-PM_L1.2+` and `ASPM_L1.2+`.
+- Runtime `i2c_hid_acpi` unload: `idma64.0` dropped from `~924–2,973/s` to `0/s`; 5s `turbostat` IRQs fell `50,146 -> 9,210`, `Pkg%pc2` rose `0% -> 44.17%`, and `Pkg%pc3` rose `0% -> 16.70%`.
+- `tlp-stat -c` parsed all three modes (`PRF`, `BAL`, `SAV`) in `99-custom.conf`, and `loq-power-switch` `power-saver` state verified live (`low-power`, `powersupersave`, `RAPL=15W/28W`, `EPP=power`, `no_turbo=1`, `max_perf_pct=50`, `i2c_hid_acpi` & `nvidia_drm` unloaded, `r8169` unbound, `ananicy-cpp` & `ssh-reverse-tunnel` down).
 
 ### Pending Manual Verification
 - 1-hour `measure_sleep_watts.sh` run on battery for steady-state S3 wattage.
 - `loginctl hibernate` resume test from `/swap/swapfile`.
 - Full 2-hour `suspend-then-hibernate` transition test.
+- Live transition checks for `loq-power-switch balanced` and `loq-power-switch performance`, plus AC/BAT udev plug/unplug cycling.

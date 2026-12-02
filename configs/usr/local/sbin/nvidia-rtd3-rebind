@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOCK="/run/nvidia-rtd3-rebind.lock"
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+GPU="0000:01:00.0"
+AUD="0000:01:00.1"
+RP="0000:00:01.0"
+
+if ! grep -q "Enabled" "/proc/driver/nvidia/gpus/$GPU/power" 2>/dev/null; then
+  if ! fuser /dev/nvidia* >/dev/null 2>&1; then
+    modprobe -r nvidia_drm nvidia_modeset nvidia_uvm 2>/dev/null || true
+    if [ -e "/sys/bus/pci/drivers/nvidia/$GPU" ]; then
+      echo "$GPU" > /sys/bus/pci/drivers/nvidia/unbind
+    fi
+    echo "$GPU" > /sys/bus/pci/drivers/nvidia/bind
+  fi
+fi
+
+# Only keep nvidia_drm loaded on AC; keep unloaded on BAT so GPU stays in D3cold
+if [ "$(cat /sys/class/power_supply/ACAD/online 2>/dev/null || echo 1)" = "1" ]; then
+  modprobe nvidia_drm modeset=1 2>/dev/null || true
+else
+  modprobe -r nvidia_drm nvidia_modeset 2>/dev/null || true
+fi
+
+for dev in "$RP" "$GPU" "$AUD"; do
+  [ -w "/sys/bus/pci/devices/$dev/power/control" ] && echo auto > "/sys/bus/pci/devices/$dev/power/control" || true
+done
